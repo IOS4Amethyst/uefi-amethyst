@@ -1,0 +1,755 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1391,9 +1391,9 @@
+   Config->ConnectAll      = TomlGetBoolean (Boot, "connect_all", TRUE);
+ 
+   Ui              = TomlGet (Root, "ui");
+-  Config->Title   = UniXNUAsciiToUnicode (TomlGetString (Ui, "title", "UniXNU"));
++  Config->Title   = UniXNUAsciiToUnicode (TomlGetString (Ui, "title", "Boot menu"));
+   Config->Scale   = (UINTN)MAX (0, TomlGetInteger (Ui, "scale", 0));
+-  Config->ShowLogo = TomlGetBoolean (Ui, "logo", TRUE);
++  Config->ShowLogo = TomlGetBoolean (Ui, "logo", FALSE);
+   Layout          = TomlGetString (Ui, "layout", "auto");
+   if (AsciiStrCmp (Layout, "landscape") == 0) {
+     Config->Layout = UniXNULayoutLandscape;
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -518,7 +518,9 @@
+   UINTN                           VisibleRows;
+   UINTN                           TextColumns;      ///< Text mode only.
+   UINTN                           TextRows;
++  BOOLEAN                         Simple;           ///< Icon row (UiSimple.c); decided for each frame.
+   CHAR16                          Info[96];         ///< Injection summary line.
++  BOOLEAN                         DriversFailed;    ///< The simple menu shows Info only then.
+   CHAR16                          Notice[96];       ///< Result of the last boot attempt.
+ } UNIXNU_UI;
+ 
+@@ -535,6 +537,48 @@
+   IN UINT32         Height
+   );
+ 
++//
++// The simple menu (UiSimple.c).
++//
++BOOLEAN
++UniXNUUiSimpleFits (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config
++  );
++
++VOID
++UniXNUUiSimpleDrawFrame (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config
++  );
++
++VOID
++UniXNUUiSimpleDrawEntry (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config,
++  IN UINTN          Index,
++  IN BOOLEAN        Selected
++  );
++
++VOID
++UniXNUUiSimpleDrawStatus (
++  IN UNIXNU_UI     *Ui,
++  IN UINTN         Line,
++  IN CONST CHAR16  *Text
++  );
++
++VOID
++UniXNUUiSimpleDrawProgress (
++  IN UNIXNU_UI  *Ui,
++  IN INTN       RemainingMs,
++  IN INTN       TotalMs
++  );
++
++VOID
++UniXNUUiSimpleDrawStarting (
++  IN UNIXNU_UI  *Ui
++  );
++
+ VOID
+ UniXNUUiInit (
+   IN  UNIXNU_CONFIG  *Config,
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -118,6 +118,8 @@
+     (UINT32)Stats.AcpiInstalled
+     );
+ 
++  Ui.DriversFailed = Stats.DriversFailed > 0;
++
+   Countdown = TRUE;
+   for ( ; ;) {
+     Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
+@@ -154,6 +156,10 @@
+       continue;
+     }
+ 
++    if (Ui.Simple) {
++      UniXNUUiSimpleDrawStarting (&Ui);
++    }
++
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+       return EFI_SUCCESS;
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -4,7 +4,7 @@
+   Degradation rules (see README):
+   - No input device: the timeout always runs (fallback_timeout replaces a
+     negative timeout) and the highlight rotates through the entries.
+-  - Any key press stops both the countdown and the rotation.
++  - Any key press stops the rotation and gives a running countdown 30 s more.
+   - The countdown always boots the default entry; rotation is display only.
+ 
+   Copyright (c) 2026, UniXNU contributors. All rights reserved.
+@@ -15,6 +15,7 @@
+ 
+ #define TICK_MS             100
+ #define DEFAULT_ROTATE_SEC  2
++#define IDLE_MS             30000  // After the last key press, when a countdown was running.
+ 
+ #ifndef SCAN_SUSPEND
+ #define SCAN_SUSPEND  0x0102
+@@ -102,6 +103,7 @@
+   BOOLEAN        HasInput;
+   BOOLEAN        UserActive;
+   INTN           RemainingMs;
++  INTN           TotalMs;
+   UINTN          RotateMs;
+   UINTN          RotateAccum;
+   INTN           LastShownSecond;
+@@ -124,6 +126,7 @@
+     RotateMs = DEFAULT_ROTATE_SEC * 1000;
+   }
+ 
++  TotalMs = RemainingMs;
+   UniXNUUiDrawFrame (Ui, Config);
+   for (Index = 0; Index < Count; Index++) {
+     UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
+@@ -132,7 +135,7 @@
+   UniXNUUiDrawStatus (
+     Ui,
+     1,
+-    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
++    HasInput ? L"Volume: choose    Power: start"
+              : L"No input device: the default entry boots when the timer ends"
+     );
+   if (Ui->Notice[0] != L'\0') {
+@@ -173,7 +176,9 @@
+   for ( ; ;) {
+     INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
+ 
+-    if (Second != LastShownSecond) {
++    if (Ui->Simple) {
++      UniXNUUiSimpleDrawProgress (Ui, RemainingMs, TotalMs);
++    } else if (Second != LastShownSecond) {
+       DrawCountdown (Ui, Config, RemainingMs, HasInput);
+       LastShownSecond = Second;
+     }
+@@ -190,6 +195,11 @@
+         if (RemainingMs <= 0) {
+           UniXNULog ("menu: timeout, booting default %u", (UINT32)Config->DefaultIndex);
+           Selected = Config->DefaultIndex;
++          if (Selected != Previous) {
++            UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);
++            UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);
++          }
++
+           break;
+         }
+       }
+@@ -208,12 +218,19 @@
+ 
+       if (!UserActive) {
+         //
+-        // The first key takes over: no more countdown or rotation, and the
+-        // highlight returns to the default before the key applies.
++        // The first key takes over: no more rotation, and the highlight
++        // returns to the default before the key applies.
+         //
+-        UserActive  = TRUE;
+-        RemainingMs = -1;
+-        Selected    = Config->DefaultIndex;
++        UserActive = TRUE;
++        Selected   = Config->DefaultIndex;
++      }
++
++      if (Key.ScanCode == SCAN_ESC) {
++        RemainingMs = -1;                       // a keyboard can still stop the countdown
++        TotalMs     = -1;
++      } else if ((RemainingMs >= 0) && (RemainingMs < IDLE_MS)) {
++        RemainingMs = IDLE_MS;
++        TotalMs     = IDLE_MS;
+       }
+ 
+       if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
+@@ -426,6 +443,10 @@
+   Items = (Entry->ConfirmCount > 0) ? Entry->ConfirmCount + 1 : 0;
+   Shown = Items > 0 ? Items - 1 : 0;
+ 
++  if (Ui->Simple) {
++    UniXNUUiSimpleDrawProgress (Ui, -1, 0);   // no countdown runs while the question waits
++  }
++
+   UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
+   UniXNUUiDrawStatus (Ui, 0, Line);
+   UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Volume keys: choose     Power key: confirm" : L"Power key = confirm     any other key = cancel");
+--- a/package/UniXNUPkg/Library/UniXNULib/Ui.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+@@ -717,7 +717,7 @@
+   if (Ui->Mode == UniXNUUiText) {
+     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+     gST->ConOut->ClearScreen (gST->ConOut);
+-    UnicodeSPrint (Line, sizeof (Line), L"%s  (UniXNU %a)", Config->Title, UNIXNU_VERSION_STRING);
++    UnicodeSPrint (Line, sizeof (Line), L"%s", Config->Title);
+     TextPrintAt (Ui, 0, EFI_WHITE | EFI_BACKGROUND_BLACK, Line);
+     TextPrintAt (Ui, 1, EFI_DARKGRAY | EFI_BACKGROUND_BLACK, Config->SourceLabel);
+     Ui->MenuTop     = 3;
+@@ -742,6 +742,12 @@
+     return;
+   }
+ 
++  Ui->Simple = UniXNUUiSimpleFits (Ui, Config);
++  if (Ui->Simple) {
++    UniXNUUiSimpleDrawFrame (Ui, Config);
++    return;
++  }
++
+   if (Ui->Portrait) {
+     DrawFramePortrait (Ui, Config);
+     return;
+@@ -850,6 +856,11 @@
+     return;
+   }
+ 
++  if (Ui->Simple) {
++    UniXNUUiSimpleDrawEntry (Ui, Config, Index, Selected);
++    return;
++  }
++
+   if (Ui->Portrait) {
+     DrawEntryPortrait (Ui, Config, Index, Selected);
+     return;
+@@ -906,6 +917,11 @@
+     return;
+   }
+ 
++  if (Ui->Simple) {
++    UniXNUUiSimpleDrawStatus (Ui, Line, Text);
++    return;
++  }
++
+   if (Ui->Portrait) {
+     DrawStatusPortrait (Ui, Line, Text);
+     return;
+--- a/package/UniXNUPkg/Library/UniXNULib/UiSimple.c
++++ b/package/UniXNUPkg/Library/UniXNULib/UiSimple.c
+@@ -0,0 +1,493 @@
++/** @file
++  The simple boot menu: a row of icons on black, a countdown bar and one line
++  of help, as in Amethyst-XNU-DualBooter.
++
++  Used on a tall panel with one to three entries. Everything else keeps the
++  list in Ui.c. Problems (a bad configuration, a boot that failed) are still
++  shown, between the icons and the bar.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include "Internal.h"
++#include "UiSimpleAssets.h"
++
++#define PIXEL(r, g, b)  { (b), (g), (r), 0 }
++
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBlack = PIXEL (0x00, 0x00, 0x00);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mWhite = PIXEL (0xFF, 0xFF, 0xFF);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mIdle  = PIXEL (0x8A, 0x8A, 0x8A);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mHelp  = PIXEL (0xA0, 0xA0, 0xA0);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mTrack = PIXEL (0x3A, 0x3A, 0x3A);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mAlert = PIXEL (0xFF, 0x8A, 0x80);
++
++#define FRAME_W      336
++#define FRAME_H      392
++#define FRAME_R      56
++#define FRAME_LINE   6
++#define COLUMN       380
++#define ICON_TOP     34
++#define LABEL_TOP    (ICON_TOP + SIMPLE_ICON_SIZE + 24)
++#define BAR_W        800
++#define BAR_H        12
++#define SIDE         60
++#define TEXT_PITCH   (SIMPLE_TEXT_HEIGHT + 6)
++#define MAX_TEXT     159
++
++//
++// Rows, for the 2712 pixel panel this was drawn for.
++//
++#define ROW(Ui, y)   ((UINTN)(Ui)->Height * (y) / 2712)
++#define FRAME_ROW    1140
++#define QUESTION_ROW 1680
++#define NOTICE_ROW   1800
++#define ERROR_ROW    1920
++#define BAR_ROW      2200
++#define HELP_ROW     2270
++#define INFO_ROW     2420
++
++BOOLEAN
++UniXNUUiSimpleFits (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  return (Ui->Mode == UniXNUUiGraphics) && Ui->Portrait && (Ui->Width >= 1080) && (Ui->Height >= 2000) &&
++         (Config->EntryCount >= 1) && (Config->EntryCount <= 3);
++}
++
++STATIC
++VOID
++Fill (
++  IN UNIXNU_UI                      *Ui,
++  IN UINTN                          X,
++  IN UINTN                          Y,
++  IN UINTN                          W,
++  IN UINTN                          H,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Color
++  )
++{
++  if ((X >= Ui->Width) || (Y >= Ui->Height)) {
++    return;
++  }
++
++  Ui->Gop->Blt (Ui->Gop, &Color, EfiBltVideoFill, 0, 0, X, Y, MIN (W, Ui->Width - X), MIN (H, Ui->Height - Y), 0);
++}
++
++STATIC
++CONST SIMPLE_GLYPH *
++GlyphOf (
++  IN CHAR16  C
++  )
++{
++  return &mSimpleGlyphs[((C >= 0x20) && (C <= 0x7E)) ? (C - 0x20) : ('?' - 0x20)];
++}
++
++STATIC
++UINTN
++TextWidth (
++  IN CONST CHAR16  *Text,
++  IN UINTN         Len
++  )
++{
++  UINTN  Index;
++  UINTN  W;
++
++  for (Index = 0, W = 0; Index < Len; Index++) {
++    W += GlyphOf (Text[Index])->Width;
++  }
++
++  return W;
++}
++
++//
++// Draw Len characters into a black Stride x at least SIMPLE_TEXT_HEIGHT pixel
++// buffer, from column X on. The caller has checked that they fit.
++//
++STATIC
++VOID
++TextToBuffer (
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
++  IN UINTN                              Stride,
++  IN UINTN                              X,
++  IN CONST CHAR16                       *Text,
++  IN UINTN                              Len,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL      Color
++  )
++{
++  CONST SIMPLE_GLYPH  *Glyph;
++  CONST UINT8         *Data;
++  UINTN               Index;
++  UINTN               At;
++  UINTN               Run;
++  UINTN               Alpha;
++
++  for (Index = 0; Index < Len; Index++) {
++    Glyph = GlyphOf (Text[Index]);
++    Data  = mSimpleData + Glyph->Offset;
++    for (At = 0; At < (UINTN)Glyph->Width * SIMPLE_TEXT_HEIGHT; Data++) {
++      Alpha = *Data >> 6;
++      for (Run = (*Data & 63) + 1; Run > 0; Run--, At++) {
++        if (Alpha != 0) {
++          EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *P = &Buffer[At / Glyph->Width * Stride + X + At % Glyph->Width];
++
++          P->Red   = (UINT8)(Color.Red * Alpha / 3);
++          P->Green = (UINT8)(Color.Green * Alpha / 3);
++          P->Blue  = (UINT8)(Color.Blue * Alpha / 3);
++        }
++      }
++    }
++
++    X += Glyph->Width;
++  }
++}
++
++STATIC
++VOID
++DrawLine (
++  IN UNIXNU_UI                      *Ui,
++  IN UINTN                          Y,
++  IN CONST CHAR16                   *Text,
++  IN UINTN                          Len,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Color
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
++  UINTN                          W;
++
++  W = TextWidth (Text, Len);
++  if ((W == 0) || (W > Ui->Width) || (Y + SIMPLE_TEXT_HEIGHT > Ui->Height)) {
++    return;
++  }
++
++  Buffer = AllocateZeroPool (W * SIMPLE_TEXT_HEIGHT * sizeof (*Buffer));
++  if (Buffer == NULL) {
++    return;
++  }
++
++  TextToBuffer (Buffer, W, 0, Text, Len, Color);
++  Ui->Gop->Blt (Ui->Gop, Buffer, EfiBltBufferToVideo, 0, 0, (Ui->Width - W) / 2, Y, W, SIMPLE_TEXT_HEIGHT, 0);
++  FreePool (Buffer);
++}
++
++//
++// Two centered rows, broken at a space where there is one. Text that does not fit ends in "...".
++//
++STATIC
++VOID
++DrawMessage (
++  IN UNIXNU_UI                      *Ui,
++  IN UINTN                          Y,
++  IN CONST CHAR16                   *Text,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Color
++  )
++{
++  CHAR16   Last[MAX_TEXT + 4];
++  BOOLEAN  Long;
++  UINTN    Row;
++  UINTN    Left;
++  UINTN    Fit;
++  UINTN    Cut;
++
++  Fill (Ui, 0, Y, Ui->Width, 2 * TEXT_PITCH, mBlack);
++  Left = StrLen (Text);
++  Long = Left > MAX_TEXT;
++  Left = MIN (Left, (UINTN)MAX_TEXT);
++  for (Row = 0; (Row < 2) && (Left > 0); Row++) {
++    for (Fit = 0; (Fit < Left) && (TextWidth (Text, Fit + 1) <= Ui->Width - 2 * SIDE); Fit++) {
++    }
++
++    Cut = Fit;
++    if ((Fit < Left) && (Row == 0)) {
++      while ((Cut > 0) && (Text[Cut] != L' ')) {
++        Cut--;
++      }
++
++      if (Cut == 0) {
++        Cut = Fit;
++      }
++    }
++
++    if ((Fit < Left) ? (Row == 1) : Long) {
++      CopyMem (Last, Text, Cut * sizeof (CHAR16));
++      Last[Cut]     = L'.';
++      Last[Cut + 1] = L'.';
++      Last[Cut + 2] = L'.';
++      while ((Cut > 0) && (TextWidth (Last, Cut + 3) > Ui->Width - 2 * SIDE)) {
++        Cut--;
++        Last[Cut] = L'.';
++      }
++
++      DrawLine (Ui, Y + Row * TEXT_PITCH, Last, Cut + 3, Color);
++      return;
++    }
++
++    DrawLine (Ui, Y + Row * TEXT_PITCH, Text, Cut, Color);
++    Text += Cut;
++    Left -= Cut;
++    while ((Left > 0) && (*Text == L' ')) {
++      Text++;
++      Left--;
++    }
++  }
++}
++
++//
++// How far a rounded corner of radius R cuts into row Y of a shape H rows high.
++//
++STATIC
++UINTN
++Inset (
++  IN UINTN  Y,
++  IN UINTN  H,
++  IN UINTN  R
++  )
++{
++  UINTN  D;
++  UINTN  Root;
++
++  D = (Y < R) ? R - Y : ((Y + R >= H) ? R - (H - 1 - Y) : 0);
++  if (D == 0) {
++    return 0;
++  }
++
++  for (Root = 0; (Root + 1) * (Root + 1) <= R * R - D * D; Root++) {
++  }
++
++  return R - Root;
++}
++
++STATIC
++VOID
++PaintRow (
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Row,
++  IN UINTN                              X,
++  IN UINTN                              W,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL      Color
++  )
++{
++  while (W-- > 0) {
++    Row[X++] = Color;
++  }
++}
++
++STATIC
++VOID
++IconToBuffer (
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
++  IN CONST SIMPLE_ICON                  *Icon
++  )
++{
++  CONST UINT8  *Data;
++  CONST UINT8  *End;
++  CONST UINT8  *Color;
++  UINTN        At;
++  UINTN        Count;
++  BOOLEAN      Repeat;
++
++  Data = mSimpleData + Icon->Offset;
++  End  = Data + Icon->Length;
++  At   = 0;
++  while (Data < End) {
++    Repeat = (*Data & 0x80) != 0;
++    Count  = (*Data++ & 0x7F) + 1;
++    for ( ; (Count > 0) && (At < SIMPLE_ICON_SIZE * SIMPLE_ICON_SIZE); Count--, At++) {
++      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *P = &Buffer[(ICON_TOP + At / SIMPLE_ICON_SIZE) * FRAME_W +
++                                                  (FRAME_W - SIMPLE_ICON_SIZE) / 2 + At % SIMPLE_ICON_SIZE];
++
++      Color    = mSimpleData + Icon->Palette + 3 * *Data;
++      P->Red   = Color[0];
++      P->Green = Color[1];
++      P->Blue  = Color[2];
++      if (!Repeat) {
++        Data++;
++      }
++    }
++
++    if (Repeat) {
++      Data++;
++    }
++  }
++}
++
++VOID
++UniXNUUiSimpleDrawEntry (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config,
++  IN UINTN          Index,
++  IN BOOLEAN        Selected
++  )
++{
++  UNIXNU_ENTRY                   *Entry;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Row;
++  CHAR16                         Label[MAX_TEXT + 1];
++  UINTN                          Icon;
++  UINTN                          Len;
++  UINTN                          Column;
++  UINTN                          Y;
++  UINTN                          Outer;
++  UINTN                          Inner;
++
++  if (Index >= Config->EntryCount) {
++    return;
++  }
++
++  Buffer = AllocateZeroPool (FRAME_W * FRAME_H * sizeof (*Buffer));
++  if (Buffer == NULL) {
++    return;
++  }
++
++  Entry = &Config->Entries[Index];
++  Icon  = 3;
++  if (Entry->Type == UniXNUEntryXnu) {
++    Icon = 0;
++  } else if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionReset)) {
++    Icon = 1;
++  } else if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionShutdown)) {
++    Icon = 2;
++  }
++
++  IconToBuffer (Buffer, &mSimpleIcons[Icon]);
++
++  if (Selected) {
++    for (Y = 0; Y < FRAME_H; Y++) {
++      Row   = Buffer + Y * FRAME_W;
++      Outer = Inset (Y, FRAME_H, FRAME_R);
++      if ((Y < FRAME_LINE) || (Y >= FRAME_H - FRAME_LINE)) {
++        PaintRow (Row, Outer, FRAME_W - 2 * Outer, mWhite);
++        continue;
++      }
++
++      Inner = FRAME_LINE + Inset (Y - FRAME_LINE, FRAME_H - 2 * FRAME_LINE, FRAME_R - FRAME_LINE);
++      PaintRow (Row, Outer, Inner - Outer, mWhite);
++      PaintRow (Row, FRAME_W - Inner, Inner - Outer, mWhite);
++    }
++  }
++
++  //
++  // The label, cut with "..." when it is wider than the frame's inside.
++  //
++  Len = MIN (StrLen (Entry->Title), (UINTN)MAX_TEXT);
++  CopyMem (Label, Entry->Title, Len * sizeof (CHAR16));
++  Label[Len] = L'\0';
++  while ((TextWidth (Label, Len) > FRAME_W - 40) && (Len > 4)) {
++    Len--;
++    Label[Len - 1] = L'.';
++    Label[Len - 2] = L'.';
++    Label[Len - 3] = L'.';
++    Label[Len]     = L'\0';
++  }
++
++  if (TextWidth (Label, Len) <= FRAME_W) {
++    TextToBuffer (
++      Buffer + LABEL_TOP * FRAME_W,
++      FRAME_W,
++      (FRAME_W - TextWidth (Label, Len)) / 2,
++      Label,
++      Len,
++      Selected ? mWhite : mIdle
++      );
++  }
++
++  Column = MIN ((UINTN)COLUMN, Ui->Width / 3);
++  Ui->Gop->Blt (
++             Ui->Gop,
++             Buffer,
++             EfiBltBufferToVideo,
++             0,
++             0,
++             (Ui->Width - Column * Config->EntryCount) / 2 + Index * Column + (Column - FRAME_W) / 2,
++             ROW (Ui, FRAME_ROW),
++             FRAME_W,
++             FRAME_H,
++             0
++             );
++  FreePool (Buffer);
++}
++
++VOID
++UniXNUUiSimpleDrawFrame (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  CHAR16  Line[MAX_TEXT + 1];
++
++  Ui->VisibleRows   = Config->EntryCount;
++  Ui->ContentTop    = ROW (Ui, 160);
++  Ui->ContentBottom = ROW (Ui, BAR_ROW - 40);
++  Fill (Ui, 0, 0, Ui->Width, Ui->Height, mBlack);
++  if (Config->Error[0] != '\0') {
++    UnicodeSPrint (Line, sizeof (Line), L"config error: %a", Config->Error);
++    DrawMessage (Ui, ROW (Ui, ERROR_ROW), Line, mAlert);
++  } else if (Config->Notice[0] != '\0') {
++    UnicodeSPrint (Line, sizeof (Line), L"%a", Config->Notice);
++    DrawMessage (Ui, ROW (Ui, ERROR_ROW), Line, mAlert);
++  }
++
++  if (Ui->DriversFailed) {
++    DrawMessage (Ui, ROW (Ui, INFO_ROW), Ui->Info, mAlert);
++  }
++}
++
++VOID
++UniXNUUiSimpleDrawStatus (
++  IN UNIXNU_UI     *Ui,
++  IN UINTN         Line,
++  IN CONST CHAR16  *Text
++  )
++{
++  if (Line == 0) {
++    DrawMessage (Ui, ROW (Ui, QUESTION_ROW), Text, mWhite);
++  } else if (Line == 1) {
++    DrawMessage (Ui, ROW (Ui, HELP_ROW), Text, mHelp);
++  } else {
++    DrawMessage (Ui, ROW (Ui, NOTICE_ROW), Text, mAlert);
++  }
++}
++
++VOID
++UniXNUUiSimpleDrawProgress (
++  IN UNIXNU_UI  *Ui,
++  IN INTN       RemainingMs,
++  IN INTN       TotalMs
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
++  UINTN                          Y;
++  UINTN                          Cut;
++  UINTN                          Left;
++
++  Buffer = AllocateZeroPool (BAR_W * BAR_H * sizeof (*Buffer));
++  if (Buffer == NULL) {
++    return;
++  }
++
++  if ((RemainingMs >= 0) && (TotalMs > 0)) {
++    Left = BAR_W * (UINTN)MIN (RemainingMs, TotalMs) / (UINTN)TotalMs;
++    for (Y = 0; Y < BAR_H; Y++) {
++      Cut = Inset (Y, BAR_H, BAR_H / 2);
++      PaintRow (Buffer + Y * BAR_W, Cut, BAR_W - 2 * Cut, mTrack);
++      if (Left > 2 * Cut) {
++        PaintRow (Buffer + Y * BAR_W, Cut, Left - 2 * Cut, mWhite);
++      }
++    }
++  }
++
++  Ui->Gop->Blt (Ui->Gop, Buffer, EfiBltBufferToVideo, 0, 0, (Ui->Width - BAR_W) / 2, ROW (Ui, BAR_ROW), BAR_W, BAR_H, 0);
++  FreePool (Buffer);
++}
++
++VOID
++UniXNUUiSimpleDrawStarting (
++  IN UNIXNU_UI  *Ui
++  )
++{
++  UINTN  Y;
++
++  Y = ROW (Ui, FRAME_ROW) + FRAME_H;
++  Fill (Ui, 0, Y, Ui->Width, Ui->Height - Y, mBlack);
++  DrawLine (Ui, ROW (Ui, BAR_ROW), L"Starting...", StrLen (L"Starting..."), mWhite);
++}
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -26,6 +26,8 @@
+   Slice.c
+   Toml.c
+   Ui.c
++  UiSimple.c
++  UiSimpleAssets.h
+   Volume.c
+ 
+ [Packages]
